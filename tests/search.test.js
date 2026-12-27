@@ -1,0 +1,208 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { options, MODELS, GG, search, recent, parseReply, createEngine, SearchError, baseUrl } from '../engine.js';
+
+const user = mes => ({ is_user: true, mes });
+const bot = mes => ({ is_user: false, mes });
+const chat = () => [...Array.from({ length: 9 }, (_, i) => [user('问' + i), bot('答' + i)]).flat(),
+    { is_system: true, mes: 'system' }, { is_hidden: true, mes: 'hidden' }, user('本轮')];
+const valid = { text: '1865 {{user}} <script>', sources: 1 };
+const packet = { candidates: [{ finishReason: 'STOP', content: { parts: [
+    { thought: true, text: 'private' }, { text: '1865' },
+] }, groundingMetadata: { groundingChunks: ['https://example.org', 'https://example.org', 'data:,bad'].map(uri => ({ web: { uri } })) } }] };
+function makeContext() {
+    return {
+        eventSource: new EventEmitter(),
+        eventTypes: { GENERATION_STOPPED: 'stop', CHAT_CHANGED: 'switch', GENERATION_ENDED: 'end' },
+        chatId: 'A', chat: chat(), extensionSettings: {}, mainApi: 'openai',
+        chatCompletionSettings: { chat_completion_source: 'custom', custom_url: GG + '/', custom_model: 'pg-gemini-4-neon', custom_api_format: 'openai_compat' },
+        setExtensionPrompt(name, text, ...rest) { this.note = text; this.extra = rest; },
+    };
+}
+function rig(request = async () => valid, changes = {}, sleep = async () => {}) {
+    const ctx = makeContext();
+    const cfg = { enabled: true, ...changes };
+    const state = { ctx, cfg, models: [], aborted: 0, main: 0, logs: [] };
+    const engine = createEngine({
+        getContext: () => ctx, getOptions: () => cfg, getKey: () => '', notify: msg => state.logs.push(msg),
+        request: (...args) => { state.models.push(args[2]); return request(...args); }, sleep,
+    });
+    state.send = async (type = 'normal') => {
+        let stop = false;
+        await engine.intercept([], 0, flag => { assert.equal(flag, true); stop = true; state.aborted++; }, type);
+        if (!stop && type !== 'quiet') state.main++;
+    };
+    return Object.assign(state, { engine });
+}
+test('包含 6 个完整回合和当前问题，排除旧回复、系统消息和隐藏楼层', () => {
+    const r = recent([...chat(), bot('被替换的答复')], 6);
+    assert.equal(r.current, '本轮');
+    assert.equal(r.history.length, 6);
+    assert.deepEqual(r.history[0], { user: '问3', assistant: '答3' });
+    assert.equal(r.history.at(-1).assistant, '答8');
+    assert.deepEqual(recent(chat(), 0).history, []);
+    assert.equal(recent([], 6), null);
+});
+test('设置不保留密钥，限制 GG 目标，默认关闭', () => {
+    assert.equal(options().enabled, false);
+    assert.equal(options({ key: 'SECRET', attempts: 99 }).attempts, 5);
+    assert.ok(!('key' in options({ key: 'SECRET' })));
+    for (const url of ['http://gcli.ggchan.dev', GG + '.example.org', GG + '?key=x', GG + '@example.org']) assert.throws(() => baseUrl(url));
+});
+test('来源只计实际网页，去重并忽略思考文字', () => {
+    assert.deepEqual(parseReply(packet), {text: '1865', sources: 1, hasMeta: true});
+    assert.equal(parseReply({choices:[{finish_reason:'stop',message:{content:'https://example.org'}}]}).sources,0);
+    assert.throws(() => parseReply({candidates:[{...packet.candidates[0],finishReason:'MAX_TOKENS'}]}));
+});
+test('复用连接只改副请求参数，不切换主插头', async () => {
+    const ctx = makeContext();
+    const initial = structuredClone(ctx.chatCompletionSettings);
+    ctx.ChatCompletionService = { async processRequest(p, extra, extract) {
+        assert.equal(p.model, MODELS[0]);
+        assert.equal(p.custom_api_format, 'gemini_generate_content');
+        assert.equal(p.enable_web_search, true);
+        assert.equal(extract, false);
+        assert.equal(p.stream, false);
+        return packet;
+    } };
+    await search(ctx, options(), MODELS[0], recent(ctx.chat, 6), '');
+    assert.deepEqual(ctx.chatCompletionSettings, initial);
+    ctx.chatCompletionSettings.custom_url = 'https://example.org';
+    await assert.rejects(search(ctx, options(), MODELS[0], {}, ''), /官方地址/);
+});
+test('独立请求走 Gemini 原生，重定向禁止，不出现角色预设或密钥正文', async () => {
+    const r = await search({}, options({mode:'direct'}), MODELS[2], {current:'test'}, 'SECRET', undefined, async (url, req) => {
+        assert.equal(url, GG + '/v1beta/models/' + MODELS[2] + ':generateContent');
+        assert.equal(req.redirect,'error');
+        assert.equal(req.headers['x-goog-api-key'],'SECRET');
+        assert.deepEqual(JSON.parse(req.body).tools,[{google_search:{}}]);
+        assert.doesNotMatch(req.body,/SECRET|responseMimeType/);
+        return {ok:true,json: async () => packet};
+    });
+    assert.equal(r.sources,1);
+});
+test('来源字段被酒馆删掉时不重复烧同样的请求', async () => {
+    const a = rig(search);
+    a.ctx.ChatCompletionService = {processRequest: async () => ({choices:[{finish_reason:'stop',message:{content:'可信？'}}]})};
+    await a.send();
+    assert.equal(a.models.length,1);
+    assert.equal(a.ctx.note,'');
+    assert.equal(a.main,1);
+    assert.match(a.logs.at(-1),/未保留来源/);
+});
+test('独立连接只把网页元数据计为来源，普通链接不能冒充已核实', async () => {
+    const response = { candidates: [{ finishReason: 'STOP',
+        content: { parts: [{text:'来源 https://example.org/'}] } }] };
+    const lookup = strict => search({}, options({mode:'direct', strict}), MODELS[0], {},
+        'fixture-key', undefined, async () => ({ok:true, json: async () => response}));
+    await assert.rejects(lookup(true), error => error.retry && /未见可核实来源/.test(error.message));
+    const a = rig(() => lookup(false), { strict:false });
+    await a.send();
+    assert.match(a.ctx.note, /来源未确认/);
+    const b = rig(() => lookup(true), {attempts:2});
+    await b.send();
+    assert.equal(b.models.length,2);
+    assert.equal(b.ctx.note,'');
+    assert.equal(b.main,1);
+});
+test('超时终止策略会取消底层请求并阻止主模型，迟到结果无效', async () => {
+    const late = Promise.withResolvers();
+    let signal;
+    const a = rig((...args) => { signal=args[5]; return late.promise; },
+        { attempts:1, timeout:5, failure:'stop' });
+    await a.send();
+    assert.equal(signal.aborted,true);
+    late.resolve(valid);
+    await Promise.resolve();
+    assert.equal(a.main,0);
+    assert.equal(a.aborted,1);
+    assert.equal(a.ctx.note,'');
+    assert.match(a.logs.at(-1),/等待超时/);
+});
+test('网页版缺少 Gemini 原生格式时不发兼容性不明的请求', async () => {
+    const ctx = makeContext();
+    delete ctx.chatCompletionSettings.custom_api_format;
+    let sent = false;
+    ctx.ChatCompletionService = { processRequest: () => { sent = true; } };
+    await assert.rejects(search(ctx, options(), MODELS[0], {}, ''), /网页版/);
+    assert.equal(sent, false);
+});
+test('仅本轮注入，清除时不写聊天，重抽复用，修改后重新考据', async () => {
+    const a = rig();
+    await a.send();
+    assert.match(a.ctx.note,/1865/);
+    assert.doesNotMatch(a.ctx.note,/\{\{|<script>|lore_search/);
+    assert.deepEqual(a.ctx.extra,[1,0,false,1]);
+    assert.deepEqual(a.ctx.chat,chat());
+    a.engine.end();
+    assert.equal(a.ctx.note,'');
+    await a.send('swipe');
+    assert.equal(a.models.length,1);
+    a.ctx.chat.at(-1).mes = '新的问题';
+    await a.send('regenerate');
+    assert.equal(a.models.length,2);
+});
+test('每轮总共尝试 3 次，备用模型共享上限，最终只放行一次', async () => {
+    const a = rig(async () => { throw new SearchError('失败',true); }, {backup: MODELS[1]});
+    await a.send();
+    assert.deepEqual(a.models,[MODELS[0],MODELS[1],MODELS[1]]);
+    assert.equal(a.main,1);
+    assert.equal(a.ctx.note,'');
+});
+test('失败时可终止正文，鉴权错误不重试', async () => {
+    const a = rig(async () => { throw Error('403 SECRET'); }, {failure:'stop'});
+    await a.send();
+    assert.equal(a.main,0);
+    assert.equal(a.models.length,1);
+    assert.doesNotMatch(a.logs.join(''),/SECRET/);
+});
+test('搜索中停止，即使底层不接受取消，主模型也不会启动', async () => {
+    const late = Promise.withResolvers();
+    const a = rig(() => late.promise);
+    const run = a.send();
+    a.engine.stop();
+    await run;
+    late.resolve(valid);
+    await Promise.resolve();
+    assert.equal(a.main,0);
+    assert.equal(a.aborted,1);
+    assert.equal(a.ctx.note,'');
+});
+test('等待重试时停止，跳过后续搜索和正文', async () => {
+    const ready = Promise.withResolvers();
+    const a = rig(async () => {throw Error('network');}, {}, async (_,signal) => {
+        ready.resolve();
+        await new Promise(r => signal.addEventListener('abort',r));
+    });
+    const run = a.send();
+    await ready.promise;
+    a.engine.stop();
+    await run;
+    assert.equal(a.models.length,1);
+    assert.equal(a.main,0);
+});
+test('切换聊天后，过期结果不得注入新聊天', async () => {
+    const late = Promise.withResolvers();
+    const a = rig(() => late.promise);
+    const run = a.send();
+    a.ctx.chatId = 'B';
+    late.resolve(valid);
+    await run;
+    assert.equal(a.main,0);
+    assert.equal(a.ctx.note,'');
+});
+test('后台与禁用状态不触发，重复发送拦截第二次', async () => {
+    const a = rig();
+    await a.send('quiet');
+    assert.equal(a.models.length,0);
+    const b = rig(undefined, {enabled:false});
+    await b.send();
+    assert.equal(b.models.length,0);
+    const one = a.send();
+    await a.send();
+    await one;
+    assert.equal(a.models.length,1);
+    assert.equal(a.aborted,1);
+    assert.equal(a.main,1);
+});

@@ -1,0 +1,17 @@
+{
+  "display_name": "联网考据助手 · TT-WebSearch",
+  "loading_order": 25,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "jcjgfx-commits",
+  "version": "0.1.0",
+  "auto_update": false,
+  "generate_interceptor": "TTWebSearchBeforeReply",
+  "hooks": {
+    "enable": "enable",
+    "activate": "activate",
+    "disable": "disable",
+    "delete": "disable",
+    "clean": "clean"
+  }
+}
