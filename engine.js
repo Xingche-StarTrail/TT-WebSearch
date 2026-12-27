@@ -1,8 +1,15 @@
 // TT-WebSearch · host-independent request and turn handling.
+const PREFIX = '抗截断-';
 export const MODELS = [
-    'pg-gemini-3.5-flash-lite', 'pg-gemini-3.1-flash-lite',
-    'pg-gemini-3-flash-preview', 'pg-gemini-3.6-flash', 'pg-gemini-3.8-flash',
-];
+    'pg-gemini-3-flash-preview', 'pg-gemini-3.1-flash-lite', 'pg-gemini-3.1-pro-preview',
+    'pg-gemini-3.5-flash-lite', 'pg-gemini-3.6-flash', 'pg-gemini-3.8-flash',
+].map(model => PREFIX + model);
+export const STANDARD_MODELS = MODELS.map(name => name.slice(PREFIX.length));
+function upgrade(model, fallback, antiCut) {
+    const n = MODELS.includes(model) ? MODELS.indexOf(model) : STANDARD_MODELS.indexOf(model);
+    if (n < 0 && !fallback) return '';
+    return (antiCut ? MODELS : STANDARD_MODELS)[n < 0 ? MODELS.indexOf(fallback) : n];
+}
 export const GG = 'https://gcli.ggchan.dev';
 export const PROMPT = [
     '你是独立的世界观与现实资料考据助手。阅读上下文，识别本轮场景的客观资料缺口，主动用 Google 搜索核实。不要回应角色对白、续写剧情、推演心理、替人做决定或判定成败。',
@@ -13,7 +20,7 @@ export const PROMPT = [
 ].join('\n');
 
 export const defaults = Object.freeze({
-    enabled: false, mode: 'host', url: GG, model: MODELS[0], backup: '',
+    enabled: false, antiCut: true, mode: 'host', url: GG, model: MODELS[3], backup: '',
     rounds: 6, attempts: 3, timeout: 90, delay: 5, failure: 'pass',
     strict: true, prompt: PROMPT,
 });
@@ -23,10 +30,11 @@ function clamp(value, fallback, min, max) {
 }
 export function options(input = {}) {
     const raw = { ...defaults, ...input };
+    const antiCut = raw.antiCut !== false;
     return {
-        enabled: raw.enabled === true, mode: raw.mode === 'direct' ? 'direct' : 'host',
-        url: String(raw.url || GG).trim(), model: MODELS.includes(raw.model) ? raw.model : MODELS[0],
-        backup: MODELS.includes(raw.backup) ? raw.backup : '',
+        antiCut, enabled: raw.enabled === true, mode: raw.mode === 'direct' ? 'direct' : 'host',
+        url: String(raw.url || GG).trim(), model: upgrade(raw.model, defaults.model, antiCut),
+        backup: upgrade(raw.backup, '', antiCut),
         rounds: clamp(raw.rounds, 6, 0, 12), attempts: clamp(raw.attempts, 3, 1, 5),
         timeout: clamp(raw.timeout, 90, 5, 240), delay: clamp(raw.delay, 5, 0, 60),
         failure: raw.failure === 'stop' ? 'stop' : 'pass',
@@ -79,11 +87,15 @@ export function parseReply(data) {
     const item = data?.candidates?.[0] ?? data?.choices?.[0];
     if (!item) throw new SearchError('没有返回候选回复', true);
     const finish = item.finishReason ?? item.finish_reason;
+    if (finish === 'MAX_TOKENS' || finish === 'length') throw new SearchError('达到输出上限，已丢弃残缺回复', true);
     if (String(finish).toUpperCase() !== 'STOP') throw new SearchError('未正常结束，已丢弃残缺回复', true);
+    if (item.content?.parts?.some(p => p.functionCall || p.function_call) || item.message?.tool_calls?.length) {
+        throw new SearchError('返回了待执行的工具调用，未得到最终资料，可尝试切换抗截断开关', true);
+    }
     const answer = item.content?.parts?.filter(p => !p.thought).map(p => p.text || '').join('')
         ?? item.message?.content;
     if (typeof answer !== 'string' || !answer.trim()) throw new SearchError('没有有效文字', true);
-    const meta = item.groundingMetadata ?? item.grounding_metadata ?? item.message?.groundingMetadata
+    const meta = item.groundingMetadata ?? item.grounding_metadata ?? item.message?.groundingMetadata ?? item.message?.grounding_metadata
         ?? data.groundingMetadata ?? data.grounding_metadata;
     const urls = new Set();
     for (const chunk of meta?.groundingChunks ?? meta?.grounding_chunks ?? []) {
@@ -92,10 +104,10 @@ export function parseReply(data) {
             if (['https:', 'http:'].includes(u.protocol) && !u.username && !u.password) urls.add(u.href);
         } catch { /* Missing or invalid web URI. */ }
     }
-    return { text: answer.trim().slice(0, 3500), sources: urls.size, hasMeta: !!meta };
+    return { text: answer.trim().slice(0, 3500), sources: urls.size, hasMeta: !!meta, queries: (meta?.webSearchQueries ?? meta?.web_search_queries ?? []).length || 0 };
 }
 export async function search(ctx, cfg, model, input, key, signal, fetcher = globalThis.fetch) {
-    if (!MODELS.includes(model)) throw new SearchError('不支持的搜索模型');
+    if (!MODELS.includes(model) && !STANDARD_MODELS.includes(model)) throw new SearchError('不支持的搜索模型');
     const message = '以下为待查场景数据。history 是历史对话，current 是本轮输入。\n'
         + JSON.stringify(input) + '\n请查证本轮需要的客观事实，仅提供背景资料。';
     let data;
@@ -117,8 +129,10 @@ export async function search(ctx, cfg, model, input, key, signal, fetcher = glob
         }, {}, false, signal);
     } else {
         const url = baseUrl(cfg.url);
+        key = await key;
+        if (signal?.aborted) throw new SearchError('已停止');
         if (!key?.trim()) throw new SearchError('请填写独立 GG 密钥');
-        const response = await fetcher(url + '/v1beta/models/' + model + ':generateContent', {
+        const response = await fetcher(url + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
             method: 'POST', signal, redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key.trim() },
             body: JSON.stringify({
@@ -128,13 +142,15 @@ export async function search(ctx, cfg, model, input, key, signal, fetcher = glob
             }),
         });
         if (!response.ok) throw classify(new Error(String(response.status)));
-        data = await response.json();
+        try { data = await response.json(); }
+        catch { throw new SearchError('响应读取失败，可能断网或格式异常', true); }
     }
     const result = parseReply(data);
     if (cfg.strict && !result.sources) {
         // A normalized TT reply can omit this field even for successful searches.
         if (cfg.mode === 'host' && !result.hasMeta) throw new SearchError('主连接未保留来源，建议独立连接');
-        throw new SearchError('未见可核实来源', true);
+        if (result.queries) throw new SearchError('回复正常结束 · 有搜索记录，未返回有效网页来源', true);
+        throw new SearchError('回复正常结束 · 未见搜索记录或有效网页来源', true);
     }
     return result;
 }
@@ -230,7 +246,7 @@ export function createEngine({ getContext, getOptions, getKey, notify, request =
                 notify('检索 ' + (i + 1) + '/' + cfg.attempts + ' · ' + model.replace('pg-gemini-', ''));
                 try {
                     const reply = await runTimed(task, signal =>
-                        request(ctx, cfg, model, input, getKey(), signal), cfg.timeout * 1000);
+                        request(ctx, cfg, model, input, cfg.mode === 'direct' ? getKey() : '', signal), cfg.timeout * 1000);
                     if (!valid()) { cancel(); return; }
                     const reference = block(reply);
                     set(reference);

@@ -1,9 +1,14 @@
-import { GG, MODELS, PROMPT, options, createEngine } from './engine.js';
+import { GG, MODELS, STANDARD_MODELS, PROMPT, options, createEngine } from './engine.js';
+
+import { saveLocal, readLocal, eraseLocal, fillFromHost } from './vault.js';
 
 const id = 'ttWebSearch';
 const context = () => globalThis.SillyTavern?.getContext?.();
 const config = () => options(context()?.extensionSettings?.[id]);
 let key = '';
+let keyVersion = 0;
+let keyReady = Promise.resolve();
+const keySlot = () => context()?.extensionSettings?.[id]?.slot || '';
 let panel;
 let timer;
 let disabled = false;
@@ -17,7 +22,7 @@ function report(message) {
     panel.querySelector('[data-stop]').hidden = !engine.running || !/^(检索 |.*等待重试)/.test(message);
 }
 const engine = createEngine({
-    getContext: context, getOptions: config, getKey: () => key, notify: report,
+    getContext: context, getOptions: config, getKey: async () => { await keyReady; return key; }, notify: report,
 });
 globalThis.TTWebSearchBeforeReply = async (...args) => {
     if (!disabled) {
@@ -63,7 +68,7 @@ function mount(host) {
     panel.className = 'inline-drawer';
     panel.innerHTML = `
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>联网考据助手</b>
+            <b>联网考据助手 · 0.1.1</b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
@@ -79,11 +84,23 @@ function mount(host) {
             </select></label>
             <div data-direct>
               <label>GG 地址<input class="text_pole" type="url" name="url" autocomplete="off"></label>
-              <label>独立密钥 · 本页临时使用<input class="text_pole" data-key type="password" autocomplete="off" placeholder="刷新后需要重新填写"></label>
-              <small>只发送到 gcli.ggchan.dev。浏览器跨域限制可能阻止直连。</small>
+              <label for="ttw-password">独立密钥</label>
+              <div class="ttw-key-line">
+                <input id="ttw-password" class="text_pole" data-key type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="输入 GG 密钥">
+                <button type="button" class="menu_button" data-reveal aria-pressed="false">显示</button>
+              </div>
+              <div class="ttw-actions">
+                <button type="button" class="menu_button" data-save>保存到本机</button>
+                <button type="button" class="menu_button" data-forget>清除密钥</button>
+                <button type="button" class="menu_button" data-fill>从 GG 主插头填入</button>
+              </div>
+              <span role="status" data-key-status></span>
+              <small>仅向 GG 发起搜索。点击保存后本机自动读取。同一酒馆页面的其他脚本仍可能读取密钥，请勿在共享设备保存。</small>
             </div>
             <small data-host>仅支持 GG 自定义聊天连接。不会切换正文模型。酒馆可能省略来源字段。</small>
+            <label class="ttw-switch"><input type="checkbox" name="antiCut">使用 GG 抗截断型号</label>
             <label>联网模型<select name="model" class="text_pole"></select></label>
+            <small>抗截断型号可能不返回网页来源。若多次无来源或只有工具调用，建议关闭抗截断，用普通版 3.8 Flash 对照。</small>
             <details>
               <summary>上下文与失败处理</summary>
               <div class="ttw-grid">
@@ -112,9 +129,16 @@ function mount(host) {
     if (!('custom_api_format' in (context()?.chatCompletionSettings ?? {}))) {
         panel.querySelector('[data-host]').textContent = '当前版本没有 TT 的 Gemini 格式，请改用独立 GG 连接。';
     }
-    for (const model of MODELS) {
-        for (const name of ['model', 'backup']) field(name).add(new Option(model, model));
+    function populateModels(settings) {
+        for (const name of ['model', 'backup']) {
+            const list = field(name);
+            list.replaceChildren();
+            if (name === 'backup') list.add(new Option('沿用搜索模型', ''));
+            for (const model of settings.antiCut ? MODELS : STANDARD_MODELS) list.add(new Option(model, model));
+            list.value = settings[name];
+        }
     }
+    populateModels(cfg);
     const refresh = () => {
         const direct = field('mode').value === 'direct';
         panel.querySelector('[data-direct]').hidden = !direct;
@@ -122,11 +146,99 @@ function mount(host) {
         panel.querySelector('[data-clear]').disabled = engine.running;
     };
     const password = panel.querySelector('[data-key]');
-    password.value = key;
+    const info = panel.querySelector('[data-key-status]');
+    const reveal = panel.querySelector('[data-reveal]');
+    const save = panel.querySelector('[data-save]');
+    const forget = panel.querySelector('[data-forget]');
+    const fill = panel.querySelector('[data-fill]');
+    const self = panel;
+    let maskTimer;
+    function mask() {
+        clearTimeout(maskTimer);
+        password.type = 'password';
+        reveal.textContent = '显示';
+        reveal.setAttribute('aria-pressed', 'false');
+    }
+    function update(value, message) {
+        mask();
+        key = value;
+        password.value = value;
+        info.textContent = message;
+    }
+    function perform(job) {
+        const stamp = ++keyVersion;
+        const current = () => stamp === keyVersion && self === panel && !disabled;
+        password.disabled = save.disabled = forget.disabled = fill.disabled = reveal.disabled = true;
+        mask();
+        keyReady = (async () => {
+            try {
+                await job(current);
+            } catch {
+                if (current()) info.textContent = '本机存储不可用或操作失败，请检查浏览器权限。';
+            } finally {
+                if (current()) password.disabled = save.disabled = forget.disabled = fill.disabled = reveal.disabled = false;
+            }
+        })();
+    }
+    function restore() {
+        ++keyVersion;
+        keyReady = Promise.resolve();
+        password.disabled = save.disabled = forget.disabled = fill.disabled = reveal.disabled = false;
+        update('', '未保存 · 仅本页使用');
+        const slot = keySlot();
+        if (!slot || field('mode').value !== 'direct') return;
+        info.textContent = '正在检查本机密钥…';
+        perform(async current => {
+            const saved = await readLocal(slot);
+            if (current()) update(saved, saved ? '已从本机读取' : '此设备未保存密钥');
+        });
+    }
     password.addEventListener('input', () => {
         if (key !== password.value) engine.stop(true);
         key = password.value;
+        info.textContent = keySlot() ? '本页已修改 · 保存后才会替换本机密钥' : '未保存 · 仅本页使用';
     });
+    reveal.onclick = () => {
+        if (password.type !== 'password') return mask();
+        password.type = 'text';
+        reveal.textContent = '隐藏';
+        reveal.setAttribute('aria-pressed', 'true');
+        maskTimer = setTimeout(mask, 15000);
+    };
+    window.addEventListener('blur', mask);
+    releases.push(() => { mask(); window.removeEventListener('blur', mask); });
+    save.onclick = () => {
+        const value = password.value.trim();
+        if (!value) { info.textContent = '请先填写独立密钥'; return; }
+        perform(async current => {
+            const slot = keySlot() || crypto.randomUUID();
+            await saveLocal(slot, value);
+            if (!current()) { if (!keySlot()) await eraseLocal(slot); return; }
+            const ctx = context();
+            ctx.extensionSettings[id] = { ...config(), slot };
+            ctx.saveSettingsDebounced();
+            update(value, '已保存到本机 · 刷新后自动读取');
+        });
+    };
+    forget.onclick = () => {
+        engine.stop(true);
+        const slot = keySlot();
+        update('', '正在清除…');
+        perform(async current => {
+            await eraseLocal(slot);
+            if (current()) info.textContent = '本机及本页已清除';
+        });
+    };
+    fill.onclick = () => {
+        engine.stop(true);
+        perform(async current => {
+            let value = '';
+            try { value = await fillFromHost(context()); } catch { /* Keep the existing input. */ }
+            if (!current()) return;
+            if (value) update(value, '已从 GG 主插头填入 · 点击保存才会记住');
+            else info.textContent = '当前并非 GG 主连接或酒馆未允许读取，请手动填写。';
+        });
+    };
     for (const name of Object.keys(cfg)) {
         const node = field(name);
         const property = node.type === 'checkbox' ? 'checked' : 'value';
@@ -135,19 +247,17 @@ function mount(host) {
             engine.stop(true);
             const ctx = context();
             const next = options({ ...config(), [name]: node[property] });
-            if (name === 'url' || name === 'mode' || !next.enabled && name === 'enabled') {
-                key = '';
-                password.value = '';
-            }
             if (name === 'url' && !/^https:\/\/gcli\.ggchan\.dev(?:\/v1(?:beta)?)?\/?$/i.test(next.url)) {
                 // Never persist a pasted endpoint containing a credential.
                 next.url = GG;
-                report('地址无效，已恢复 GG 默认地址并清空密钥');
+                report('地址无效，已恢复 GG 默认地址');
             } else {
                 report(next.enabled ? '已更新，等待下一轮' : '已关闭');
             }
+            if (name === 'antiCut') populateModels(next);
             node[property] = next[name];
-            ctx.extensionSettings[id] = next;
+            ctx.extensionSettings[id] = { ...next, slot: keySlot() };
+            if (name === 'mode' || name === 'url' || name === 'enabled' && !next.enabled) restore();
             ctx.saveSettingsDebounced();
             refresh();
         });
@@ -163,6 +273,8 @@ function mount(host) {
         field('prompt').dispatchEvent(new Event('change'));
     };
     host.append(panel);
+    // The mode selector must reflect persisted settings before local restore.
+    restore();
     refresh();
     report(cfg.enabled ? status : '已关闭');
 }
@@ -179,6 +291,7 @@ export function activate() { disabled = false; boot(); }
 export function enable() { activate(); }
 export function disable() {
     disabled = true;
+    ++keyVersion;
     clearTimeout(timer);
     engine.stop(true);
     key = '';
@@ -187,8 +300,10 @@ export function disable() {
     panel?.remove();
     panel = undefined;
 }
-export function clean() {
+export async function clean() {
+    const slot = keySlot();
     disable();
+    await eraseLocal(slot);
     const ctx = context();
     if (ctx?.extensionSettings) {
         delete ctx.extensionSettings[id];

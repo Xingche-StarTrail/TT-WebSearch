@@ -51,7 +51,7 @@ test('设置不保留密钥，限制 GG 目标，默认关闭', () => {
     for (const url of ['http://gcli.ggchan.dev', GG + '.example.org', GG + '?key=x', GG + '@example.org']) assert.throws(() => baseUrl(url));
 });
 test('来源只计实际网页，去重并忽略思考文字', () => {
-    assert.deepEqual(parseReply(packet), {text: '1865', sources: 1, hasMeta: true});
+    assert.deepEqual(parseReply(packet), {text: '1865', sources: 1, hasMeta: true, queries: 0});
     assert.equal(parseReply({choices:[{finish_reason:'stop',message:{content:'https://example.org'}}]}).sources,0);
     assert.throws(() => parseReply({candidates:[{...packet.candidates[0],finishReason:'MAX_TOKENS'}]}));
 });
@@ -73,7 +73,7 @@ test('复用连接只改副请求参数，不切换主插头', async () => {
 });
 test('独立请求走 Gemini 原生，重定向禁止，不出现角色预设或密钥正文', async () => {
     const r = await search({}, options({mode:'direct'}), MODELS[2], {current:'test'}, 'SECRET', undefined, async (url, req) => {
-        assert.equal(url, GG + '/v1beta/models/' + MODELS[2] + ':generateContent');
+        assert.equal(url, GG + '/v1beta/models/' + encodeURIComponent(MODELS[2]) + ':generateContent');
         assert.equal(req.redirect,'error');
         assert.equal(req.headers['x-goog-api-key'],'SECRET');
         assert.deepEqual(JSON.parse(req.body).tools,[{google_search:{}}]);
@@ -96,7 +96,7 @@ test('独立连接只把网页元数据计为来源，普通链接不能冒充�
         content: { parts: [{text:'来源 https://example.org/'}] } }] };
     const lookup = strict => search({}, options({mode:'direct', strict}), MODELS[0], {},
         'fixture-key', undefined, async () => ({ok:true, json: async () => response}));
-    await assert.rejects(lookup(true), error => error.retry && /未见可核实来源/.test(error.message));
+    await assert.rejects(lookup(true), error => error.retry && /有效网页来源/.test(error.message));
     const a = rig(() => lookup(false), { strict:false });
     await a.send();
     assert.match(a.ctx.note, /来源未确认/);
@@ -146,7 +146,7 @@ test('仅本轮注入，清除时不写聊天，重抽复用，修改后重新�
 test('每轮总共尝试 3 次，备用模型共享上限，最终只放行一次', async () => {
     const a = rig(async () => { throw new SearchError('失败',true); }, {backup: MODELS[1]});
     await a.send();
-    assert.deepEqual(a.models,[MODELS[0],MODELS[1],MODELS[1]]);
+    assert.deepEqual(a.models,[MODELS[3],MODELS[1],MODELS[1]]);
     assert.equal(a.main,1);
     assert.equal(a.ctx.note,'');
 });
@@ -205,4 +205,57 @@ test('后台与禁用状态不触发，重复发送拦截第二次', async () =>
     assert.equal(a.models.length,1);
     assert.equal(a.aborted,1);
     assert.equal(a.main,1);
+});
+
+test('六个抗截断型号与升级迁移，保留空备用模型', () => {
+    assert.equal(MODELS.length,6);
+    assert.equal(new Set(MODELS).size,6);
+    assert.equal(options().model,'抗截断-pg-gemini-3.5-flash-lite');
+    assert.equal(options().backup,'');
+    for (const model of MODELS) {
+        assert.match(model,/^抗截断-pg-gemini-/);
+        const old=model.slice(4);
+        assert.equal(options({model:old}).model,model);
+        assert.equal(options({backup:old}).backup,model);
+        assert.equal(options({model}).model,model);
+    }
+});
+test('正常结束无来源、搜索记录无网页、达到输出限制和断流分别提示', async () => {
+    const candidate = packet.candidates[0];
+    const lookup=fn=>search({},options({mode:'direct'}),MODELS[5],{},'test',undefined,
+        async()=>({ok:true,json:fn}));
+    await assert.rejects(lookup(()=>({candidates:[{...candidate,groundingMetadata:null}]})),/正常结束.*未见搜索/);
+    await assert.rejects(lookup(()=>({candidates:[{...candidate,groundingMetadata:{webSearchQueries:['a']}}]})),/有搜索记录/);
+    await assert.rejects(lookup(()=>({candidates:[{...candidate,finishReason:'MAX_TOKENS'}]})),/达到输出上限/);
+    await assert.rejects(lookup(()=>{throw Error('fixture');}),/响应读取失败/);
+});
+test('等待本机密钥时按停止，不会再发出网络请求', async () => {
+    const controller=new AbortController(), key=Promise.withResolvers();
+    let sent=false;
+    const pending=search({},options({mode:'direct'}),MODELS[0],{},key.promise,controller.signal,()=>{sent=true});
+    controller.abort();
+    key.resolve('fake');
+    await assert.rejects(pending,/已停止/);
+    assert.equal(sent,false);
+});
+test('非 GG 主连接不尝试取密钥', async () => {
+    const {fillFromHost}=await import('../vault.js');
+    const ctx=makeContext();
+    ctx.chatCompletionSettings.custom_url='https://gcli.ggchan.dev.example.net';
+    ctx.getRequestHeaders=()=>{throw Error('unexpected')};
+    assert.equal(await fillFromHost(ctx),'');
+});
+
+test('切换抗截断保留主备型号，普通版不拼接额外前缀',async()=>{
+    const cfg=options({model:MODELS[5],backup:MODELS[1],antiCut:false,mode:'direct'});
+    assert.equal(cfg.model,'pg-gemini-3.8-flash');
+    assert.equal(cfg.backup,'pg-gemini-3.1-flash-lite');
+    assert.equal(options({...cfg,antiCut:true}).model,MODELS[5]);
+    await search({},cfg,cfg.model,{},'fixture',undefined,async url=>{
+        assert.equal(url,GG+'/v1beta/models/pg-gemini-3.8-flash:generateContent');
+        return {ok:true,json:async()=>packet};
+    });
+});
+test('工具调用请求没有检索结果，不能当作正文资料',()=>{
+    assert.throws(()=>parseReply({candidates:[{finishReason:'STOP',content:{parts:[{functionCall:{name:'test'}}]}}]}),/工具调用/);
 });

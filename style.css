@@ -27,3 +27,8 @@
     #tt-websearch .text_pole { font-size: 16px; }
     #tt-websearch :is(summary, .menu_button, .ttw-switch, input:not([type=checkbox]), select) { min-height: 44px; }
 }
+
+#tt-websearch .ttw-key-line { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:.4rem; align-items:center; }
+#tt-websearch .ttw-actions { display:flex; gap:.45rem; flex-wrap:wrap; margin:.5rem 0; }
+#tt-websearch [data-key-status] { display:block; font-size:.9em; margin-bottom:.3rem; }
+#tt-websearch [data-save] { border-color:#47bda6; }
