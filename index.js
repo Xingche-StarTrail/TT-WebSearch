@@ -1,4 +1,4 @@
-import { GG, MODELS, STANDARD_MODELS, PROMPT, options, createEngine } from './engine.js';
+import { GG, MODELS, STANDARD_MODELS, STRATEGIES, PROMPT, options, createEngine } from './engine.js';
 
 import { saveLocal, readLocal, eraseLocal, fillFromHost } from './vault.js';
 
@@ -21,7 +21,20 @@ function report(message) {
     panel.querySelector('output').textContent = message;
     panel.querySelector('[data-stop]').hidden = !engine.running || !/^(检索 |.*等待重试)/.test(message);
 }
+function updateMode() {
+    if (!panel) return;
+    const name = panel.querySelector('[name=strategy]').value;
+    const button = panel.querySelector('[data-manual]');
+    if (!STRATEGIES[name]) return;
+    panel.querySelector('[data-strategy]').textContent = STRATEGIES[name][1];
+    button.hidden = name !== 'manual';
+    button.disabled = !panel.querySelector('[name=enabled]').checked || engine.running;
+    button.textContent = engine.armed ? '取消下一轮检索' : '仅下一轮检索';
+    button.setAttribute('aria-pressed', String(engine.armed));
+    panel.querySelector('[data-clear]').disabled = engine.running;
+}
 const engine = createEngine({
+    onState: updateMode,
     getContext: context, getOptions: config, getKey: async () => { await keyReady; return key; }, notify: report,
 });
 globalThis.TTWebSearchBeforeReply = async (...args) => {
@@ -51,7 +64,7 @@ function listen(ctx) {
         bus.on(name, callback);
         releases.push(() => (bus.removeListener ?? bus.off).call(bus, name, callback));
     }
-    on(types.GENERATION_STOPPED, () => engine.stop());
+    on(types.GENERATION_STOPPED, () => { engine.disarm(); engine.stop(); });
     on(types.GENERATION_ENDED, () => engine.end());
     on(types.CHAT_CHANGED, () => { engine.stop(true); report('已切换聊天，缓存已清空'); });
     on(types.MESSAGE_EDITED, () => engine.stop(true));
@@ -68,16 +81,19 @@ function mount(host) {
     panel.className = 'inline-drawer';
     panel.innerHTML = `
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>联网考据助手 · 0.1.2</b>
+            <b>联网考据助手 · 0.1.3</b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
           <section class="ttw-body">
-            <label class="ttw-switch"><input type="checkbox" name="enabled">每轮正文前联网考据</label>
-            <small>启用后，所选 GG 连接会收到最近的对话和本次输入。仅在愿意分享这些内容时开启。</small>
+            <label class="ttw-switch"><input type="checkbox" name="enabled">启用联网考据</label>
+            <small>触发考据时，所选 GG 连接会收到最近的对话和本次输入。仅在愿意分享这些内容时开启。</small>
             <div class="ttw-live"><output aria-live="polite"></output>
               <button type="button" class="menu_button" data-stop hidden>停止本轮</button>
             </div>
+            <label>检索模式<select name="strategy" class="text_pole"></select></label>
+            <small data-strategy></small>
+            <button type="button" class="menu_button" data-manual hidden aria-pressed="false">仅下一轮检索</button>
             <label>搜索连接<select name="mode" class="text_pole">
               <option value="host">复用当前 GG 主插头</option>
               <option value="direct">独立 GG 连接</option>
@@ -111,7 +127,7 @@ function mount(host) {
                 <label>提示词搜索上限<input name="ceiling" type="number" min="1" max="16" class="text_pole"></label>
               </div>
               <small data-budget aria-live="polite"></small>
-              <small>无需检索时直接继续正文。判断本身仍需一次考据模型请求。上游工具超限后不再重试，按最终失败设置处理。</small>
+              <small>智能、积极模式判断是否需要搜索也会调用考据模型。手动模式未触发时不调用。上游工具超限后不再重试，按最终失败设置处理。</small>
             </details>
             <details>
               <summary>上下文与失败处理</summary>
@@ -131,7 +147,7 @@ function mount(host) {
             </details>
             <details>
               <summary>考据提示词</summary>
-              <small>默认角色为「折页」。搜索预算和“无需检索”“未能联网核实”两条交付约定会自动附加到提示词末尾。</small>
+              <small>默认角色为「折页」。检索模式、搜索预算和交付约定会自动附加到提示词末尾。</small>
               <textarea name="prompt" class="text_pole" aria-label="考据提示词" rows="9" maxlength="6000"></textarea>
               <button type="button" class="menu_button" data-reset>恢复默认提示词</button>
             </details>
@@ -142,6 +158,8 @@ function mount(host) {
     if (!('custom_api_format' in (context()?.chatCompletionSettings ?? {}))) {
         panel.querySelector('[data-host]').textContent = '当前版本没有 TT 的 Gemini 格式，请改用独立 GG 连接。';
     }
+    for (const [value, [label]] of Object.entries(STRATEGIES)) field('strategy').add(new Option(label, value));
+    panel.querySelector('[data-manual]').onclick = () => engine.toggleManual();
     function populateModels(settings) {
         for (const name of ['model', 'backup']) {
             const list = field(name);
@@ -162,7 +180,7 @@ function mount(host) {
         const direct = field('mode').value === 'direct';
         panel.querySelector('[data-direct]').hidden = !direct;
         panel.querySelector('[data-host]').hidden = direct;
-        panel.querySelector('[data-clear]').disabled = engine.running;
+        updateMode();
     };
     const password = panel.querySelector('[data-key]');
     const info = panel.querySelector('[data-key-status]');

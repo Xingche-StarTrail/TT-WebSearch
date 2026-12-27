@@ -320,3 +320,73 @@ test('简报按 Unicode 字符限长，省略号计入预算',async()=>{
     const body=a.ctx.note.split('\n').at(-2);
     assert.equal(body,'📚'.repeat(199)+'…');
 });
+
+test('旧设置默认智能，四种模式均注入各自的规则且保留自定义内容',()=>{
+    assert.equal(options().strategy,'smart');
+    assert.equal(options({strategy:'__proto__'}).strategy,'smart');
+    assert.equal(options({strategy:'unknown'}).strategy,'smart');
+    for(const [strategy,title] of Object.entries({smart:'智能检索',active:'积极检索',force:'强制检索',manual:'手动检索'})){
+        const prompt=promptFor(options({strategy,prompt:'我的规则',ceiling:3}));
+        assert.ok(prompt.startsWith('我的规则'));
+        assert.ok(prompt.includes(title));
+        assert.match(prompt,/本次最多调用 3 次/);
+        assert.equal(prompt.includes('必须尝试 Google 搜索'),['force','manual'].includes(strategy));
+    }
+    assert.doesNotMatch(promptFor(options({strategy:'active'})),/纯对白、情绪推进/);
+});
+test('手动未触发跳过考据，取消、后台任务、重抽和下一轮不额外扣次',async()=>{
+    const a=rig(undefined,{strategy:'manual',failure:'stop'});
+    await a.send();
+    assert.equal(a.models.length,0);assert.equal(a.main,1);
+    a.engine.toggleManual();a.engine.toggleManual();
+    await a.send();assert.equal(a.models.length,0);
+    a.engine.toggleManual();await a.send('quiet');assert.equal(a.engine.armed,true);
+    await a.send();assert.equal(a.engine.armed,false);
+    assert.match(a.ctx.note,/1865/);a.engine.end();
+    await a.send('regenerate');assert.equal(a.ctx.note,'');
+    await a.send();assert.equal(a.models.length,1);
+    a.engine.toggleManual();await a.send('swipe');
+    assert.equal(a.models.length,2);
+});
+test('手动触发限定当前聊天，清空、停用与切换聊天不误发',async()=>{
+    const a=rig(undefined,{strategy:'manual'});
+    a.engine.toggleManual();a.ctx.chatId='B';
+    await a.send();assert.equal(a.engine.armed,false);
+    a.engine.toggleManual();a.engine.stop(true);await a.send();
+    a.cfg.enabled=false;a.engine.toggleManual();
+    assert.equal(a.engine.armed,false);
+    assert.equal(a.models.length,0);
+});
+test('仅智能和积极允许跳过，强制与手动跳过走最终失败处理',async()=>{
+    for(const strategy of ['smart','active','force','manual']){
+        const a=rig(search,{strategy,failure:'stop',attempts:3});
+        a.ctx.ChatCompletionService={processRequest:async req=>{
+            assert.equal(req.messages[0].content,promptFor(options(a.cfg)));
+            return answerPacket('无需检索');
+        }};
+        if(strategy==='manual')a.engine.toggleManual();
+        await a.send();
+        assert.equal(a.main,['active','smart'].includes(strategy)?1:0);
+        assert.equal(a.models.length,1);
+        assert.equal(a.ctx.note,'');
+        if(strategy==='manual'){ await a.send();assert.equal(a.main,1);assert.equal(a.models.length,1); }
+    }
+});
+test('强制和手动仍检查来源，失败放行一次且不注入',async()=>{
+    for(const strategy of ['force','manual']){
+        const a=rig(search,{strategy,strict:true,failure:'pass'});
+        a.ctx.ChatCompletionService={processRequest:async()=>answerPacket('没有网页依据')};
+        if(strategy==='manual')a.engine.toggleManual();
+        await a.send();
+        assert.equal(a.models.length,1);assert.equal(a.main,1);
+        assert.equal(a.ctx.note,'');assert.match(a.logs.at(-1),/主连接未保留来源/);
+    }
+});
+test('手动检索时点击停止不触发下一轮，正在运行时不能重复预约',async()=>{
+    const late=Promise.withResolvers();
+    const a=rig(()=>late.promise,{strategy:'manual'});
+    a.engine.toggleManual();const run=a.send();
+    a.engine.toggleManual();a.engine.stop();await run;late.resolve(valid);
+    assert.equal(a.main,0);assert.equal(a.engine.armed,false);
+    await a.send();assert.equal(a.models.length,1);assert.equal(a.main,1);
+});
