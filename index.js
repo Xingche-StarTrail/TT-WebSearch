@@ -68,7 +68,7 @@ function mount(host) {
     panel.className = 'inline-drawer';
     panel.innerHTML = `
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>联网考据助手 · 0.1.1</b>
+            <b>联网考据助手 · 0.1.2</b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
@@ -102,6 +102,18 @@ function mount(host) {
             <label>联网模型<select name="model" class="text_pole"></select></label>
             <small>抗截断型号可能不返回网页来源。若多次无来源或只有工具调用，建议关闭抗截断，用普通版 3.8 Flash 对照。</small>
             <details>
+              <summary>搜索预算</summary>
+              <small>每次请求单独计算。搜索次数由提示词约束，无法在 GG 内部强制中断。简报字数由扩展限制。</small>
+              <div class="ttw-grid">
+                <label>重点问题（项）<input name="focus" type="number" min="1" max="5" class="text_pole"></label>
+                <label>简报上限（字）<input name="brief" type="number" min="200" max="3500" step="1" class="text_pole"></label>
+                <label>目标搜索次数<input name="target" type="number" min="1" max="16" class="text_pole"></label>
+                <label>提示词搜索上限<input name="ceiling" type="number" min="1" max="16" class="text_pole"></label>
+              </div>
+              <small data-budget aria-live="polite"></small>
+              <small>无需检索时直接继续正文。判断本身仍需一次考据模型请求。上游工具超限后不再重试，按最终失败设置处理。</small>
+            </details>
+            <details>
               <summary>上下文与失败处理</summary>
               <div class="ttw-grid">
                 <label>最近轮数<input name="rounds" type="number" min="0" max="12" class="text_pole"></label>
@@ -119,6 +131,7 @@ function mount(host) {
             </details>
             <details>
               <summary>考据提示词</summary>
+              <small>默认角色为「折页」。搜索预算和“无需检索”“未能联网核实”两条交付约定会自动附加到提示词末尾。</small>
               <textarea name="prompt" class="text_pole" aria-label="考据提示词" rows="9" maxlength="6000"></textarea>
               <button type="button" class="menu_button" data-reset>恢复默认提示词</button>
             </details>
@@ -139,6 +152,12 @@ function mount(host) {
         }
     }
     populateModels(cfg);
+    function renderBudget(settings) {
+        field('target').max = settings.ceiling;
+        field('target').value = settings.target;
+        panel.querySelector('[data-budget]').textContent = '最多 ' + settings.focus + ' 项 · 争取 ' + settings.target
+            + ' 次内查完 · 提示最多 ' + settings.ceiling + ' 次 · 简报最多 ' + settings.brief + ' 字';
+    }
     const refresh = () => {
         const direct = field('mode').value === 'direct';
         panel.querySelector('[data-direct]').hidden = !direct;
@@ -256,6 +275,7 @@ function mount(host) {
             }
             if (name === 'antiCut') populateModels(next);
             node[property] = next[name];
+            renderBudget(next);
             ctx.extensionSettings[id] = { ...next, slot: keySlot() };
             if (name === 'mode' || name === 'url' || name === 'enabled' && !next.enabled) restore();
             ctx.saveSettingsDebounced();
@@ -272,6 +292,7 @@ function mount(host) {
         field('prompt').value = PROMPT;
         field('prompt').dispatchEvent(new Event('change'));
     };
+    renderBudget(cfg);
     host.append(panel);
     // The mode selector must reflect persisted settings before local restore.
     restore();
