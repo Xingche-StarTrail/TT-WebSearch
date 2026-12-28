@@ -1,6 +1,7 @@
 {
   "name": "tt-websearch",
-  "version": "0.1.3",
+  "version": "0.1.4",
+  "author": "星澈·星轨",
   "private": true,
   "type": "module",
   "scripts": {

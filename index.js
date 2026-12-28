@@ -81,7 +81,7 @@ function mount(host) {
     panel.className = 'inline-drawer';
     panel.innerHTML = `
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>联网考据助手 · 0.1.3</b>
+            <b>联网考据助手 · 0.1.4</b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
