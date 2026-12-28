@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { PROMPT, promptFor, options, MODELS, GG, search, recent, parseReply, createEngine, SearchError, baseUrl } from '../engine.js';
+import { PROMPT, promptFor, options, budgetOf, MODELS, GG, search, recent, parseReply, createEngine, SearchError, baseUrl } from '../engine.js';
 
 const user = mes => ({ is_user: true, mes });
 const bot = mes => ({ is_user: false, mes });
@@ -51,7 +51,8 @@ test('设置不保留密钥，限制 GG 目标，默认关闭', () => {
     for (const url of ['http://gcli.ggchan.dev', GG + '.example.org', GG + '?key=x', GG + '@example.org']) assert.throws(() => baseUrl(url));
 });
 test('来源只计实际网页，去重并忽略思考文字', () => {
-    assert.deepEqual(parseReply(packet), {text: '1865', sources: 1, hasMeta: true, queries: 0});
+    assert.deepEqual(parseReply(packet), {text: '1865', sources: 1, hasMeta: true, queries: 0,
+        evidence: { terms: [], pages: [{ title: 'example.org', url: 'https://example.org/' }] }});
     assert.equal(parseReply({choices:[{finish_reason:'stop',message:{content:'https://example.org'}}]}).sources,0);
     assert.throws(() => parseReply({candidates:[{...packet.candidates[0],finishReason:'MAX_TOKENS'}]}));
 });
@@ -271,7 +272,7 @@ test('折页按预算接单，旧默认升级，自定义不被覆盖',async()=>
     assert.equal(cfg.prompt,'我的自定义');
     assert.equal(cfg.target,3);
     assert.equal(options({brief:1}).brief,200);
-    assert.equal(options({ceiling:100}).ceiling,16);
+    assert.equal(options({ceiling:100}).ceiling,24);
     const check=text=>assert.match(text,/我的自定义[^]*2 个关键问题.*3 次.*3 次.*500 字/);
     const ctx=makeContext();
     ctx.ChatCompletionService={processRequest:async req=>{check(req.messages[0].content);return packet;}};
@@ -319,6 +320,120 @@ test('简报按 Unicode 字符限长，省略号计入预算',async()=>{
     await a.send();
     const body=a.ctx.note.split('\n').at(-2);
     assert.equal(body,'📚'.repeat(199)+'…');
+    assert.equal(a.engine.preview.reference, a.ctx.note);
+    assert.equal(a.engine.preview.truncated, true);
+    assert.equal(a.engine.preview.chars, 200);
+});
+
+test('四档预算和检索模式独立，两种连接实际使用该档输出上限',async()=>{
+    for(const [depth, expected] of Object.entries({
+        light:[2,3,5,1000,2048,60], standard:[3,5,8,1500,3200,90],
+        deep:[6,10,15,4000,8192,150], wide:[10,16,24,8000,16384,240],
+    })){
+        for (const strategy of ['smart','active','force','manual']) {
+            const cfg=options({depth,strategy});
+            assert.equal(cfg.strategy,strategy);
+            assert.deepEqual(Object.values(budgetOf(cfg)),expected);
+            assert.deepEqual(options(cfg),cfg);
+            const ctx=makeContext();
+            ctx.ChatCompletionService={processRequest:async req=>{
+                assert.equal(req.max_tokens,expected[4]);
+                assert.equal(req.messages[0].content,promptFor(cfg));
+                return packet;
+            }};
+            await search(ctx,cfg,MODELS[0],{},'');
+            await search(ctx,{...cfg,mode:'direct'},MODELS[0],{},'fixture',undefined,async (url,req)=>{
+                const data=JSON.parse(req.body);
+                assert.equal(data.generationConfig.maxOutputTokens,expected[4]);
+                assert.equal(data.systemInstruction.parts[0].text,promptFor(cfg));
+                return Response.json(packet);
+            });
+        }
+    }
+});
+
+test('旧版预算与用户提示词保留，自定义值受限，默认包含跨场景规则',()=>{
+    assert.equal(options().depth,'standard');
+    const old=options({timeout:125,focus:4,brief:2500,prompt:'自定义'});
+    assert.equal(old.depth,'custom');
+    assert.equal(old.prompt,'自定义');
+    assert.deepEqual(Object.values(budgetOf(old)),[4,5,8,2500,3200,125]);
+    assert.deepEqual(Object.values(budgetOf(options({depth:'custom',timeout:999,focus:12,brief:9000,
+        target:88,ceiling:2,tokens:20000}))),[10,2,2,8000,16384,240]);
+    assert.equal(options({depth:'constructor'}).depth,'standard');
+    assert.match(PROMPT,/弹唱和看房/);
+    assert.match(PROMPT,/不猜曲名/);
+    assert.match(promptFor(options({depth:'deep'})),/交给正文模型取舍/);
+});
+
+test('预览只取上游返回的词和网页，过滤无效地址、重复项和思考内容',()=>{
+    const data=structuredClone(packet);
+    data.candidates[0].groundingMetadata=undefined;
+    data.candidates[0].grounding_metadata={
+        web_search_queries:[' song ','song',null,12,'home'],
+        grounding_chunks:['https://a.test/','https://a.test','javascript:alert(1)','https://user:pass@a.test/']
+            .map(uri=>({web:{title:'测试',uri}})),
+    };
+    const reply=parseReply(data);
+    assert.deepEqual(reply.evidence,{terms:['song','home'],pages:[{title:'测试',url:'https://a.test/'}]});
+    assert.ok(!JSON.stringify(reply).includes('private'));
+});
+
+test('预览与交给酒馆的文本相同，结束后仍可看，重抽复用，失败及换聊天不残留',async()=>{
+    const a=rig(async()=>parseReply(packet));
+    await a.send();
+    const original=a.ctx.note;
+    assert.equal(a.engine.preview.reference,original);
+    a.engine.end();
+    assert.equal(a.ctx.note,'');
+    assert.equal(a.engine.preview.reference,original);
+    await a.send('swipe');
+    assert.equal(a.engine.preview.reused,true);
+    assert.equal(a.engine.preview.reference,a.ctx.note);
+    assert.equal(a.models.length,1);
+    a.engine.stop(true);
+    assert.equal(a.engine.preview,null);
+    const b=rig(search,{attempts:1});
+    b.ctx.ChatCompletionService={processRequest:async()=>packet};
+    await b.send();
+    b.ctx.ChatCompletionService={processRequest:async()=>({candidates:[{...packet.candidates[0],
+        groundingMetadata:{webSearchQueries:['test']}}]})};
+    await b.send();
+    assert.equal(b.ctx.note,'');
+    assert.equal(b.engine.preview.reference,undefined);
+    assert.deepEqual(b.engine.preview.evidence,{terms:['test'],pages:[]});
+    assert.match(b.engine.preview.failure,/未返回有效网页/);
+    assert.ok(!JSON.stringify(b.engine.preview).includes('1865'));
+});
+
+test('同轮失败重试只预览最后一次，手动未触发不残留',async()=>{
+    let calls=0;
+    const a=rig(async()=>{
+        if(!calls++)throw Object.assign(new SearchError('重试',true),{evidence:{terms:['旧词'],pages:[]}});
+        return parseReply(packet);
+    },{strategy:'manual',backup:MODELS[0]});
+    a.engine.toggleManual();
+    await a.send();
+    assert.equal(a.engine.preview.attempt,2);
+    assert.equal(a.engine.preview.model,MODELS[0]);
+    assert.deepEqual(a.engine.preview.evidence.terms,[]);
+    await a.send();
+    assert.equal(a.engine.preview,null);
+    assert.equal(a.ctx.note,'');
+});
+
+test('新一轮等待或中止后不能再看到上次来源，迟到的结果不更新预览',async()=>{
+    let complete;
+    const a=rig(async()=>a.models.length===1?parseReply(packet):new Promise(resolve=>{complete=resolve;}));
+    await a.send();
+    assert.ok(a.engine.preview);
+    const pending=a.send();
+    assert.equal(a.engine.preview,null);
+    a.engine.stop();
+    complete(parseReply(packet));
+    await pending;
+    assert.equal(a.engine.preview,null);
+    assert.equal(a.ctx.note,'');
 });
 
 test('旧设置默认智能，四种模式均注入各自的规则且保留自定义内容',()=>{

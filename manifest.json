@@ -4,7 +4,7 @@
   "js": "index.js",
   "css": "style.css",
   "author": "星澈·星轨",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "auto_update": false,
   "generate_interceptor": "TTWebSearchBeforeReply",
   "hooks": {

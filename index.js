@@ -1,4 +1,4 @@
-import { GG, MODELS, STANDARD_MODELS, STRATEGIES, PROMPT, options, createEngine } from './engine.js';
+import { GG, MODELS, STANDARD_MODELS, STRATEGIES, DEPTHS, BUDGET_FIELDS, budgetOf, PROMPT, options, createEngine } from './engine.js';
 
 import { saveLocal, readLocal, eraseLocal, fillFromHost } from './vault.js';
 
@@ -23,6 +23,7 @@ function report(message) {
 }
 function updateMode() {
     if (!panel) return;
+    renderPreview();
     const name = panel.querySelector('[name=strategy]').value;
     const button = panel.querySelector('[data-manual]');
     if (!STRATEGIES[name]) return;
@@ -32,6 +33,32 @@ function updateMode() {
     button.textContent = engine.armed ? '取消下一轮检索' : '仅下一轮检索';
     button.setAttribute('aria-pressed', String(engine.armed));
     panel.querySelector('[data-clear]').disabled = engine.running;
+}
+function renderPreview() {
+    const p = engine.preview;
+    const find = name => panel.querySelector('[data-preview-' + name + ']');
+    const { terms = [], pages = [] } = p?.evidence ?? {};
+    find('summary').textContent = engine.running ? '采集中' : !p ? '暂无资料'
+        : (p.reused ? '复用 · ' : '') + (p.reference ? p.chars + ' 字 · ' + pages.length + ' 个来源' : '未注入');
+    find('state').textContent = !p ? (engine.running ? '等待搜索结果' : '本轮尚未收到搜索结果')
+        : p.model + ' · 第 ' + p.attempt + ' 次尝试 · ' + (p.failure || (p.skip ? '无需检索'
+            : '简报 ' + p.chars + ' 字' + (p.truncated ? '（已截短）' : '') + '，含说明共 ' + Array.from(p.reference).length + ' 字'));
+    find('body').hidden = !p;
+    find('reference').textContent = p?.reference || '未向正文提供资料';
+    find('terms').textContent = terms.length ? terms.join('\n') : '未返回搜索词';
+    const list = find('pages');
+    list.replaceChildren();
+    if (!pages.length) list.textContent = '未返回网页来源';
+    for (const page of pages) {
+        const row = document.createElement('li');
+        const link = document.createElement('a');
+        link.href = page.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer nofollow';
+        link.textContent = page.title;
+        row.append(link);
+        list.append(row);
+    }
 }
 const engine = createEngine({
     onState: updateMode,
@@ -81,7 +108,7 @@ function mount(host) {
     panel.className = 'inline-drawer';
     panel.innerHTML = `
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>联网考据助手 · 0.1.4</b>
+            <b>联网考据助手 · 0.1.5</b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
@@ -91,9 +118,38 @@ function mount(host) {
             <div class="ttw-live"><output aria-live="polite"></output>
               <button type="button" class="menu_button" data-stop hidden>停止本轮</button>
             </div>
+            <details class="ttw-preview">
+              <summary>考据结果预览 <span data-preview-summary></span></summary>
+              <small data-preview-state></small>
+              <div data-preview-body hidden>
+                <b>本轮注入原文</b>
+                <div data-preview-reference tabindex="0"></div>
+                <b>搜索词</b>
+                <div data-preview-terms></div>
+                <b>网页来源</b>
+                <ol data-preview-pages></ol>
+                <small>仅显示最后一次尝试。搜索词和来源由上游返回，缺失时无法确认。点击来源会打开外部网页。</small>
+              </div>
+              <small>预览只留在当前页面，清空本轮缓存、切换聊天或刷新后清除。</small>
+            </details>
             <label>检索模式<select name="strategy" class="text_pole"></select></label>
             <small data-strategy></small>
             <button type="button" class="menu_button" data-manual hidden aria-pressed="false">仅下一轮检索</button>
+            <label>采集深度<select name="depth" class="text_pole"></select></label>
+            <small data-budget aria-live="polite"></small>
+            <details data-settings>
+              <summary>搜索预算</summary>
+              <small>每次请求单独计算。修改任意一项将切换至自定义。搜索次数仅通过提示词约束，GG 可能超出。简报字数由扩展限制。</small>
+              <div class="ttw-grid">
+                <label>重点问题（项）<input name="focus" type="number" min="1" max="10" class="text_pole"></label>
+                <label>简报上限（字）<input name="brief" type="number" min="200" max="8000" class="text_pole"></label>
+                <label>目标搜索次数<input name="target" type="number" min="1" max="24" class="text_pole"></label>
+                <label>提示词搜索上限<input name="ceiling" type="number" min="1" max="24" class="text_pole"></label>
+                <label>输出上限（Token）<input name="tokens" type="number" min="512" max="16384" class="text_pole"></label>
+                <label>单次超时（秒）<input name="timeout" type="number" min="5" max="240" class="text_pole"></label>
+              </div>
+              <small>输出上限只针对联网模型。深度、广域可能增加等待时间、额度消耗和正文输入长度。上游工具超限后不再重试。</small>
+            </details>
             <label>搜索连接<select name="mode" class="text_pole">
               <option value="host">复用当前 GG 主插头</option>
               <option value="direct">独立 GG 连接</option>
@@ -118,23 +174,10 @@ function mount(host) {
             <label>联网模型<select name="model" class="text_pole"></select></label>
             <small>抗截断型号可能不返回网页来源。若多次无来源或只有工具调用，建议关闭抗截断，用普通版 3.8 Flash 对照。</small>
             <details>
-              <summary>搜索预算</summary>
-              <small>每次请求单独计算。搜索次数由提示词约束，无法在 GG 内部强制中断。简报字数由扩展限制。</small>
-              <div class="ttw-grid">
-                <label>重点问题（项）<input name="focus" type="number" min="1" max="5" class="text_pole"></label>
-                <label>简报上限（字）<input name="brief" type="number" min="200" max="3500" step="1" class="text_pole"></label>
-                <label>目标搜索次数<input name="target" type="number" min="1" max="16" class="text_pole"></label>
-                <label>提示词搜索上限<input name="ceiling" type="number" min="1" max="16" class="text_pole"></label>
-              </div>
-              <small data-budget aria-live="polite"></small>
-              <small>智能、积极模式判断是否需要搜索也会调用考据模型。手动模式未触发时不调用。上游工具超限后不再重试，按最终失败设置处理。</small>
-            </details>
-            <details>
               <summary>上下文与失败处理</summary>
               <div class="ttw-grid">
                 <label>最近轮数<input name="rounds" type="number" min="0" max="12" class="text_pole"></label>
                 <label>总尝试次数<input name="attempts" type="number" min="1" max="5" class="text_pole"></label>
-                <label>单次超时（秒）<input name="timeout" type="number" min="5" max="240" class="text_pole"></label>
                 <label>重试间隔（秒）<input name="delay" type="number" min="0" max="60" class="text_pole"></label>
               </div>
               <label>重试用模型<select name="backup" class="text_pole"><option value="">沿用搜索模型</option></select></label>
@@ -159,6 +202,8 @@ function mount(host) {
         panel.querySelector('[data-host]').textContent = '当前版本没有 TT 的 Gemini 格式，请改用独立 GG 连接。';
     }
     for (const [value, [label]] of Object.entries(STRATEGIES)) field('strategy').add(new Option(label, value));
+    for (const [value, preset] of Object.entries(DEPTHS)) field('depth').add(new Option(preset.label, value));
+    field('depth').add(new Option('自定义', 'custom'));
     panel.querySelector('[data-manual]').onclick = () => engine.toggleManual();
     function populateModels(settings) {
         for (const name of ['model', 'backup']) {
@@ -171,10 +216,12 @@ function mount(host) {
     }
     populateModels(cfg);
     function renderBudget(settings) {
+        field('depth').value = settings.depth;
+        for (const name of BUDGET_FIELDS) field(name).value = settings[name];
         field('target').max = settings.ceiling;
-        field('target').value = settings.target;
         panel.querySelector('[data-budget]').textContent = '最多 ' + settings.focus + ' 项 · 争取 ' + settings.target
-            + ' 次内查完 · 提示最多 ' + settings.ceiling + ' 次 · 简报最多 ' + settings.brief + ' 字';
+            + ' 次内查完 · 提示最多 ' + settings.ceiling + ' 次 · 简报最多 ' + settings.brief + ' 字'
+            + ' · ' + settings.tokens + ' Token · ' + settings.timeout + ' 秒';
     }
     const refresh = () => {
         const direct = field('mode').value === 'direct';
@@ -252,7 +299,7 @@ function mount(host) {
             await saveLocal(slot, value);
             if (!current()) { if (!keySlot()) await eraseLocal(slot); return; }
             const ctx = context();
-            ctx.extensionSettings[id] = { ...config(), slot };
+            ctx.extensionSettings[id] = { ...ctx.extensionSettings[id], ...config(), slot };
             ctx.saveSettingsDebounced();
             update(value, '已保存到本机 · 刷新后自动读取');
         });
@@ -283,7 +330,16 @@ function mount(host) {
         node.addEventListener('change', () => {
             engine.stop(true);
             const ctx = context();
-            const next = options({ ...config(), [name]: node[property] });
+            const current = config();
+            const saved = ctx.extensionSettings[id] ?? {};
+            const custom = current.depth === 'custom' ? budgetOf(current) : saved.customBudget;
+            const edit = { ...current, [name]: node[property] };
+            if (BUDGET_FIELDS.includes(name)) edit.depth = 'custom';
+            if (name === 'depth' && edit.depth === 'custom') {
+                if (custom) Object.assign(edit, budgetOf(custom));
+                panel.querySelector('[data-settings]').open = true;
+            }
+            const next = options(edit);
             if (name === 'url' && !/^https:\/\/gcli\.ggchan\.dev(?:\/v1(?:beta)?)?\/?$/i.test(next.url)) {
                 // Never persist a pasted endpoint containing a credential.
                 next.url = GG;
@@ -294,7 +350,8 @@ function mount(host) {
             if (name === 'antiCut') populateModels(next);
             node[property] = next[name];
             renderBudget(next);
-            ctx.extensionSettings[id] = { ...next, slot: keySlot() };
+            ctx.extensionSettings[id] = { ...saved, ...next, slot: keySlot(),
+                customBudget: next.depth === 'custom' ? budgetOf(next) : custom };
             if (name === 'mode' || name === 'url' || name === 'enabled' && !next.enabled) restore();
             ctx.saveSettingsDebounced();
             refresh();
